@@ -18,10 +18,11 @@ from pathlib import Path
 from flask import Flask, jsonify, request
 from common_executor import CommonExecutor, ExecutionMode, ProvisionMode
 from service.provision_json import ProvisionRequest
+from service.websocket import WebSocketService
 
 # Configuration
 DEFAULT_HOST = '127.0.0.1'
-DEFAULT_PORT = 8080
+DEFAULT_PORT = 9080
 
 # Shared timer file for multi-worker environments
 TIMER_FILE = Path(__file__).parent.parent / 'internal_timer.timestamp'
@@ -64,7 +65,39 @@ class HttpServer:
         
         # Create Flask app
         self.app = Flask(__name__)
+        
+        # Initialize WebSocket service
+        self.websocket_service = WebSocketService(self.app, self.common_executor, lambda: self.shutdown_flag)
+        self.socketio = self.websocket_service.socketio
+                
+        # Configure CORS
+        self._setup_cors()
+        
         self._setup_routes()
+    
+    def _setup_cors(self):
+        """Setup Cross-Origin Resource Sharing (CORS) headers"""
+        @self.app.after_request
+        def after_request(response):
+            # Allow requests from localhost on any port for development
+            origin = request.headers.get('Origin')
+            if origin and ('localhost' in origin or '127.0.0.1' in origin):
+                response.headers['Access-Control-Allow-Origin'] = origin
+            else:
+                # For production, you might want to be more restrictive
+                response.headers['Access-Control-Allow-Origin'] = '*'
+            
+            response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS'
+            response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
+            response.headers['Access-Control-Allow-Credentials'] = 'true'
+            return response
+        
+        @self.app.route('/<path:path>', methods=['OPTIONS'])
+        @self.app.route('/', methods=['OPTIONS'])
+        def handle_options(path=None):
+            """Handle preflight OPTIONS requests"""
+            return '', 200
+    
     
     def _setup_routes(self):
         """Setup Flask routes"""
@@ -93,7 +126,9 @@ class HttpServer:
                 'server': 'WiSUN Applications Server',
                 'pid': os.getpid(),
                 'host': request.host,
-                'uptime': time.time() - getattr(self.app, 'start_time', time.time())
+                'uptime': time.time() - getattr(self.app, 'start_time', time.time()),
+                'websocket_url': f'ws://{request.host}/socket.io/?transport=websocket',
+                'plain_websocket_available': False  # We don't have plain WebSocket yet
             })
         
         @self.app.route('/resetTimer', methods=['GET'])
@@ -429,41 +464,40 @@ class HttpServer:
                 sys.stdout = log_file
                 sys.stderr = log_file
             
-            # Use production WSGI server
+            # Use production WSGI server with SocketIO support
             try:
                 if sys.platform == "win32":
                     # Use Waitress for Windows (and as fallback)
                     from waitress import serve
-                    print(f"Starting production server (Waitress) on {self.host}:{self.port}")
-                    serve(self.app, host=self.host, port=self.port)
+                    print(f"Starting production server (Waitress) with WebSocket support on {self.host}:{self.port}")
+                    serve(self.socketio, host=self.host, port=self.port)
                 else:
-                    # Try Gunicorn for Unix systems, fallback to Waitress
+                    # Try eventlet-based SocketIO server for Unix systems, fallback to Waitress
                     try:
-                        import gunicorn.app.wsgiapp
-                        print(f"Starting production server (Gunicorn) on {self.host}:{self.port}")
-                        # Create Gunicorn application
-                        sys.argv = [
-                            'gunicorn',
-                            '--bind', f'{self.host}:{self.port}',
-                            '--workers', '4',
-                            '--worker-class', 'sync',
-                            '--timeout', '30',
-                            '--keep-alive', '2',
-                            '--max-requests', '1000',
-                            '--max-requests-jitter', '100',
-                            '--access-logfile', '-',
-                            '--error-logfile', '-',
-                            'service.http:app'
-                        ]
-                        gunicorn.app.wsgiapp.run()
-                    except ImportError:
-                        # Fallback to Waitress
+                        # Use SocketIO's built-in server with eventlet for better WebSocket performance
+                        print(f"Starting production server with WebSocket support on {self.host}:{self.port}")
+                        
+                        # Start periodic timer broadcasts to WebSocket clients
+                        self.websocket_service.start_timer_broadcast_loop()
+                        
+                        # Use SocketIO's production server
+                        self.socketio.run(
+                            self.app,
+                            host=self.host,
+                            port=self.port,
+                            debug=False,
+                            use_reloader=False
+                        )
+                    except Exception as e:
+                        print(f"SocketIO server failed: {e}")
+                        # Fallback to Waitress (WebSocket will use polling)
                         from waitress import serve
-                        print(f"Starting production server (Waitress) on {self.host}:{self.port}")
-                        serve(self.app, host=self.host, port=self.port)
-            except ImportError:
-                print("Error: Production WSGI server not available!")
-                print("Please install with: pip install waitress")
+                        print(f"Falling back to Waitress server on {self.host}:{self.port}")
+                        print("Note: WebSocket will use polling fallback")
+                        serve(self.socketio, host=self.host, port=self.port)
+            except ImportError as e:
+                print(f"Error: Production server not available: {e}")
+                print("Please install dependencies with: pip install eventlet")
                 print("Exiting...")
                 sys.exit(1)
         finally:
@@ -588,10 +622,11 @@ class HttpServer:
         return self.start(force)
 
 
-# Create a module-level app instance for Gunicorn
-# This allows Gunicorn to find the app with 'service.http:app'
+# Create a module-level app instance for external servers
+# This allows external WSGI servers to find the app with 'service.http:app'
 _server_instance = HttpServer()
 app = _server_instance.app
+socketio = _server_instance.socketio
 
 # For direct execution
 if __name__ == '__main__':
