@@ -59,17 +59,20 @@ class HttpServer:
         self.internal_timer = None
         self.watchdog_thread = None
         self.shutdown_flag = False
-        
-        # Initialize common executor
-        self.common_executor = CommonExecutor(ExecutionMode.WEB_SERVICE)
-        
+      
         # Create Flask app
         self.app = Flask(__name__)
         
-        # Initialize WebSocket service
-        self.websocket_service = WebSocketService(self.app, self.common_executor, lambda: self.shutdown_flag)
+        # Initialize WebSocket service first (without common_executor for now)
+        self.websocket_service = WebSocketService(self.app, None, lambda: self.shutdown_flag)
         self.socketio = self.websocket_service.socketio
-                
+        
+        # Initialize common executor and pass the websocket service to it
+        self.common_executor = CommonExecutor(ExecutionMode.WEB_SERVICE, self.websocket_service)
+        
+        # Now set the common_executor in the websocket_service
+        self.websocket_service.common_executor = self.common_executor
+
         # Configure CORS
         self._setup_cors()
         
@@ -109,14 +112,6 @@ class HttpServer:
                 'status': 'running',
                 'message': 'WiSUN Applications Server is running',
                 'pid': os.getpid()
-            })
-
-        @self.app.route('/health')
-        def health():
-            """Health check endpoint"""
-            return jsonify({
-                'status': 'healthy',
-                'timestamp': time.time()
             })
 
         @self.app.route('/api/info')
@@ -170,14 +165,14 @@ class HttpServer:
                     'message': 'Timer not initialized yet'
                 })
 
-        @self.app.route('/api/execute', methods=['POST'])
+        @self.app.route('/execute', methods=['POST'])
         def execute():
                 """Runs a DDP job based on the config"""
                 try:
                     job_config = ProvisionRequest.from_json(request.json)
                 except Exception as e:
                     return jsonify({'error': 'Invalid job config', 'message': str(e)}), 400
-                
+
                 try:
                     # Execute the provisioning job using the common executor
                     if job_config.mode == ProvisionMode.CPMS:
@@ -476,10 +471,7 @@ class HttpServer:
                     try:
                         # Use SocketIO's built-in server with eventlet for better WebSocket performance
                         print(f"Starting production server with WebSocket support on {self.host}:{self.port}")
-                        
-                        # Start periodic timer broadcasts to WebSocket clients
-                        self.websocket_service.start_timer_broadcast_loop()
-                        
+
                         # Use SocketIO's production server
                         self.socketio.run(
                             self.app,
@@ -488,6 +480,8 @@ class HttpServer:
                             debug=False,
                             use_reloader=False
                         )
+                        
+
                     except Exception as e:
                         print(f"SocketIO server failed: {e}")
                         # Fallback to Waitress (WebSocket will use polling)
