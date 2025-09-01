@@ -16,8 +16,10 @@ import time
 from pathlib import Path
 
 from flask import Flask, jsonify, request
+
 from common_executor import CommonExecutor, ExecutionMode, ProvisionMode
 from service.provision_json import ProvisionRequest
+from service.websocket_service import WebSocketService
 
 # Configuration
 DEFAULT_HOST = '127.0.0.1'
@@ -48,7 +50,7 @@ def set_internal_timer(timestamp=None):
         return None
 
 class HttpServer:
-    """HTTP Server management class"""
+    """HTTP Server management class with WebSocket support"""
     
     def __init__(self, host=None, port=None, pid_file=None, log_file=None):
         self.host = host or DEFAULT_HOST
@@ -59,11 +61,15 @@ class HttpServer:
         self.watchdog_thread = None
         self.shutdown_flag = False
         
-        # Initialize common executor
-        self.common_executor = CommonExecutor(ExecutionMode.WEB_SERVICE)
-        
         # Create Flask app
         self.app = Flask(__name__)
+        
+        # Initialize WebSocket service
+        self.websocket_service = WebSocketService(self.app)
+        
+        # Initialize common executor with WebSocket service
+        self.common_executor = CommonExecutor(ExecutionMode.WEB_SERVICE, self.websocket_service)
+        
         self._setup_routes()
     
     def _setup_routes(self):
@@ -156,6 +162,11 @@ class HttpServer:
                 except Exception as e:
                     return jsonify({'error': 'Execution failed', 'message': str(e)}), 500
 
+        @self.app.route('/api/websocket/status')
+        def websocket_status():
+            """Get WebSocket connection status"""
+            return jsonify(self.websocket_service.get_status())
+    
     def _check_server_status(self):
         """Background thread to monitor server status"""
         while not self.shutdown_flag:
@@ -398,7 +409,7 @@ class HttpServer:
             return False
 
     def _run_server_process(self):
-        """Run the production server process"""
+        """Run the production server process with WebSocket support"""
         self.app.start_time = time.time()
         
         # Initialize timer in the worker process
@@ -429,43 +440,72 @@ class HttpServer:
                 sys.stdout = log_file
                 sys.stderr = log_file
             
-            # Use production WSGI server
+            # Use SocketIO server for WebSocket support
+            print(f"Starting WebSocket-enabled server on {self.host}:{self.port}")
+            print(f"WebSocket endpoint: ws://{self.host}:{self.port}/socket.io/")
+            
+            # Send startup notification
+            self.websocket_service.send_system_notification('info', 
+                f'WiSUN Applications Server started on {self.host}:{self.port}', 
+                'system')
+            
+            # Try to use production WSGI server with WebSocket support
             try:
-                if sys.platform == "win32":
-                    # Use Waitress for Windows (and as fallback)
-                    from waitress import serve
-                    print(f"Starting production server (Waitress) on {self.host}:{self.port}")
-                    serve(self.app, host=self.host, port=self.port)
-                else:
-                    # Try Gunicorn for Unix systems, fallback to Waitress
-                    try:
-                        import gunicorn.app.wsgiapp
-                        print(f"Starting production server (Gunicorn) on {self.host}:{self.port}")
-                        # Create Gunicorn application
-                        sys.argv = [
-                            'gunicorn',
-                            '--bind', f'{self.host}:{self.port}',
-                            '--workers', '4',
-                            '--worker-class', 'sync',
-                            '--timeout', '30',
-                            '--keep-alive', '2',
-                            '--max-requests', '1000',
-                            '--max-requests-jitter', '100',
-                            '--access-logfile', '-',
-                            '--error-logfile', '-',
-                            'service.http:app'
-                        ]
-                        gunicorn.app.wsgiapp.run()
-                    except ImportError:
-                        # Fallback to Waitress
+                # Run SocketIO server (includes HTTP and WebSocket support)
+                self.websocket_service.run(
+                    host=self.host,
+                    port=self.port,
+                    debug=False,
+                    use_reloader=False,
+                    log_output=False
+                )
+            except Exception as e:
+                print(f"SocketIO server failed: {e}")
+                print("Falling back to production WSGI server without WebSocket support...")
+                
+                # Fallback to production WSGI server (without WebSocket)
+                try:
+                    if sys.platform == "win32":
+                        # Use Waitress for Windows (and as fallback)
                         from waitress import serve
                         print(f"Starting production server (Waitress) on {self.host}:{self.port}")
                         serve(self.app, host=self.host, port=self.port)
-            except ImportError:
-                print("Error: Production WSGI server not available!")
-                print("Please install with: pip install waitress")
-                print("Exiting...")
-                sys.exit(1)
+                    else:
+                        # Try Gunicorn for Unix systems, fallback to Waitress
+                        try:
+                            import gunicorn.app.wsgiapp
+                            print(f"Starting production server (Gunicorn) on {self.host}:{self.port}")
+                            # Create Gunicorn application
+                            sys.argv = [
+                                'gunicorn',
+                                '--bind', f'{self.host}:{self.port}',
+                                '--workers', '4',
+                                '--worker-class', 'sync',
+                                '--timeout', '30',
+                                '--keep-alive', '2',
+                                '--max-requests', '1000',
+                                '--max-requests-jitter', '100',
+                                '--access-logfile', '-',
+                                '--error-logfile', '-',
+                                'service.http:app'
+                            ]
+                            gunicorn.app.wsgiapp.run()
+                        except ImportError:
+                            # Fallback to Waitress
+                            from waitress import serve
+                            print(f"Starting production server (Waitress) on {self.host}:{self.port}")
+                            serve(self.app, host=self.host, port=self.port)
+                except ImportError:
+                    print("Error: Production WSGI server not available!")
+                    print("Please install with: pip install waitress")
+                    print("Exiting...")
+                    sys.exit(1)
+            
+        except ImportError as e:
+            print(f"Error: Required WebSocket libraries not available: {e}")
+            print("Please install with: pip install flask-socketio eventlet")
+            print("Exiting...")
+            sys.exit(1)
         finally:
             self.remove_pid_file()
 
